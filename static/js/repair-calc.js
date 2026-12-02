@@ -31,37 +31,48 @@ export function roleOf(p) {
 
 /**
  * Подходит ли товар под одно условие: yes / no / unknown (в каталоге не сказано).
- * @param {any} p @param {'tile'|'wet'|'heated'|'interior'} cond @param {any} input
+ * over_wp — клей поверх гидроизоляции: по словам заказчика (02.12.2026) только C2 TE, C2 TE S1, C2 TE S2.
+ * @param {any} p @param {'tile'|'wet'|'heated'|'interior'|'over_wp'} cond @param {any} input
  */
 export function fitOne(p, cond, input) {
   const a = p.attrs || {};
   if (cond === 'tile') return a.max_tile == null ? 'unknown' : a.max_tile >= input.tile.size ? 'yes' : 'no';
   if (cond === 'wet') return a.wet_rooms === true ? 'yes' : a.wet_rooms === false ? 'no' : 'unknown';
   if (cond === 'heated') return a.heated_floor === true ? 'yes' : a.heated_floor === false ? 'no' : 'unknown';
+  if (cond === 'over_wp') return a.waterproofing_top === true ? 'yes' : a.waterproofing_top === false ? 'no' : 'unknown';
   if (cond === 'interior') return (a.work_area?.no || []).includes('interior') ? 'no' : (a.work_area?.yes || []).includes('interior') ? 'yes' : 'unknown';
   return 'unknown';
 }
 
-/** Какие условия проверять для работы @param {string} role @param {any} input */
-export function conditionsFor(role, input) {
-  /** @type {('tile'|'wet'|'heated'|'interior')[]} */
+/**
+ * Какие условия проверять для работы. surface — для клея, когда пол и стены считаются отдельно (тёплый пол).
+ * @param {string} role @param {any} input @param {'floor'|'walls'|null} [surface]
+ */
+export function conditionsFor(role, input, surface = null) {
+  /** @type {('tile'|'wet'|'heated'|'interior'|'over_wp')[]} */
   const list = ['interior'];
   if (role === 'adhesive') list.push('tile');
   if (input.wet && role !== 'primer' && role !== 'tape') list.push('wet');
-  if (role === 'adhesive' && input.heated && input.tile.floor) list.push('heated');
+  // Тёплый пол — условие только для клея на пол: на стены клей для тёплого пола не нужен (заказчик 02.12.2026)
+  if (role === 'adhesive' && input.heated && input.tile.floor && surface !== 'walls') list.push('heated');
+  // Поверх гидроизоляции — только клеи, которые для этого подходят (C0 и C1 TE — нет)
+  if (role === 'adhesive' && input.waterproof?.on) list.push('over_wp');
   return list;
 }
+
+/** Клей на пол и на стены — отдельно, когда пол с подогревом, а плитка и на полу, и на стенах @param {any} input */
+export const splitAdhesive = (input) => !!(input.heated && input.tile?.floor && input.tile?.walls);
 
 /** Можно ли посчитать количество по данным каталога @param {any} p @param {string} role */
 export const computable = (p, role) => !!p.calc && (role !== 'grout' || p.calc.type === 'coverage');
 
 /**
  * Кандидаты на работу: товар, итог проверки и проверка по каждому условию.
- * @param {any[]} products @param {string} role @param {any} input
+ * @param {any[]} products @param {string} role @param {any} input @param {'floor'|'walls'|null} [surface]
  */
-export function candidates(products, role, input) {
+export function candidates(products, role, input, surface = null) {
   return products.filter((p) => roleOf(p) === role).map((p) => {
-    const checks = conditionsFor(role, input).map((c) => ({ cond: c, fit: fitOne(p, c, input) }));
+    const checks = conditionsFor(role, input, surface).map((c) => ({ cond: c, fit: fitOne(p, c, input) }));
     const fit = checks.some((c) => c.fit === 'no') ? 'no' : checks.some((c) => c.fit === 'unknown') ? 'unknown' : 'yes';
     return { p, fit, checks, computable: computable(p, role) };
   });
@@ -116,33 +127,40 @@ export function plan(input, products) {
     plaster: input.plaster?.on ? A.walls : 0,
     base: input.base?.on ? A.walls : 0,
     finish: input.finish?.on ? A.walls : 0,
-    primer: input.primer?.on ? (input.primer.floor ? A.floor : 0) + (input.primer.walls ? A.walls : 0) : 0,
+    // Перед штукатуркой стены грунтуют — грунтовки для стен вдвое больше (заказчик 02.12.2026)
+    primer: (input.primer?.on ? (input.primer.floor ? A.floor : 0) + (input.primer.walls ? A.walls : 0) : 0) + (input.plaster?.on ? A.walls : 0),
     waterproof: input.waterproof?.on ? A.floor + A.perimeter * overlap + clamp(Number(input.waterproof.showerM2) || 0, 0, 200) : 0,
     tape: input.waterproof?.on && input.tape?.on ? 1 : 0,
     adhesive: (input.tile?.floor ? A.floor : 0) + (input.tile?.walls ? A.walls : 0),
     grout: input.grout?.on && (input.tile?.floor || input.tile?.walls) ? 1 : 0,
   };
   if (input.tape?.on && !input.waterproof?.on) notes.push({ role: 'tape', code: 'needs_waterproof' });
+  if (input.plaster?.on) notes.push({ role: 'primer', code: 'primer_plaster' });
   if (input.grout?.on && !(input.tile?.floor || input.tile?.walls)) notes.push({ role: 'grout', code: 'needs_tile' });
 
-  for (const role of ROLES) {
-    if (!(area[role] > 0)) continue;
+  // Клей при тёплом поле — две строки: на пол (клей для тёплого пола) и на стены (заказчик 02.12.2026)
+  const units = ROLES.flatMap((role) => (role === 'adhesive' && splitAdhesive(input)
+    ? [{ role, surface: /** @type {'floor'|'walls'} */ ('floor'), area: A.floor }, { role, surface: /** @type {'floor'|'walls'} */ ('walls'), area: A.walls }]
+    : [{ role, surface: null, area: area[role] }]));
+  for (const { role, surface, area: unitArea } of units) {
+    if (!(unitArea > 0)) continue;
     const opts = input[role === 'adhesive' ? 'tile' : role] || {};
-    const cands = candidates(products, role, input);
+    const cands = candidates(products, role, input, surface);
     const usable = cands.filter((c) => c.fit !== 'no' && c.computable);
     // Затирку выбирают цветом: товар — тот, у которого есть выбранный цвет (матовая или глянцевая)
     const byVariant = role === 'grout' ? usable.find((c) => c.p.variants.some((/** @type {any} */ v) => v.id === Number(opts.variantId))) : null;
-    const chosen = byVariant || usable.find((c) => c.p.id === Number(opts.productId)) || usable.find((c) => c.fit === 'yes');
+    const wanted = Number(surface === 'walls' ? opts.wallProductId : opts.productId);
+    const chosen = byVariant || usable.find((c) => c.p.id === wanted) || usable.find((c) => c.fit === 'yes');
     // Подходящие по условиям, но без данных расхода (например, C0) — упоминаем, но не считаем
     const noCalc = cands.filter((c) => c.fit === 'yes' && !c.computable).map((c) => c.p.id);
     if (!chosen) {
-      notes.push({ role, code: usable.length ? 'no_confirmed' : 'no_product', unknown: usable.map((c) => c.p.id) });
+      notes.push({ role, surface, code: usable.length ? 'no_confirmed' : 'no_product', unknown: usable.map((c) => c.p.id) });
       continue;
     }
     const p = chosen.p;
     const variant = (role === 'grout' && p.variants.find((/** @type {any} */ v) => v.id === Number(opts.variantId))) || largestPack(p.variants);
     /** @type {any} */
-    const line = { role, productId: p.id, variantId: variant.id, fit: chosen.fit, checks: chosen.checks, options: usable.map((c) => ({ id: c.p.id, fit: c.fit })), noCalc, qty: null, formula: null, error: null };
+    const line = { role, surface, productId: p.id, variantId: variant.id, fit: chosen.fit, checks: chosen.checks, options: usable.map((c) => ({ id: c.p.id, fit: c.fit })), noCalc, qty: null, formula: null, error: null };
     const calc = p.calc;
 
     if (role === 'grout') {
@@ -171,7 +189,7 @@ export function plan(input, products) {
       if (calc.layers && (layers < calc.layers.min || layers > calc.layers.max)) line.error = { code: 'layers', min: calc.layers.min, max: calc.layers.max };
       else if (variant.packUnit !== 'л') line.error = { code: 'pack_unit' };
       else {
-        const a = area[role];
+        const a = unitArea;
         const min = a * layers * calc.rateMin / 1000 * k, max = a * layers * calc.rateMax / 1000 * k;
         line.qtyMin = ceil(min / variant.amount);
         line.qty = ceil(max / variant.amount);
@@ -185,7 +203,7 @@ export function plan(input, products) {
       else if (role === 'waterproof' && (layers < 1 || layers > 5)) line.error = { code: 'layers', min: 1, max: 5 };
       else if (variant.packUnit !== 'кг') line.error = { code: 'pack_unit' };
       else {
-        const a = area[role];
+        const a = unitArea;
         const need = a * mm * calc.rate * layers * k;
         // Несколько фасовок (гидроизоляция 5 и 10 кг): на нужное количество берём самую выгодную
         const pack = cheapestPack(p.variants, need);

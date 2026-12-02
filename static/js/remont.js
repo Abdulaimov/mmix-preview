@@ -1,7 +1,7 @@
 // Калькулятор ремонта на странице: читает форму, считает (repair-calc.js) и показывает список материалов.
 // Пересчёт — при каждом изменении; введённое запоминается в этом браузере.
 import { BASE, LANG, ROOT, api, cart, errText, esc, load, money, save, t, toast } from './common.js';
-import { PRESETS, candidates, plan, totals } from './repair-calc.js';
+import { PRESETS, candidates, plan, splitAdhesive, totals } from './repair-calc.js';
 import { packLabel } from './calc-packs.js';
 
 const form = /** @type {HTMLFormElement|null} */ (document.querySelector('[data-rc]'));
@@ -64,7 +64,7 @@ function init(form) {
     return {
       room: { length: val('length'), width: val('width'), height: val('height'), openings: val('openings') },
       wet: on('wet'), heated: on('heated'), reserve: val('reserve'),
-      tile: { floor: on('tile_on') && on('tile_floor'), walls: on('tile_on') && on('tile_walls'), size: val('tile_size'), mm: val('adh_mm'), productId: val('adh_product') },
+      tile: { floor: on('tile_on') && on('tile_floor'), walls: on('tile_on') && on('tile_walls'), size: val('tile_size'), mm: val('adh_mm'), productId: val('adh_product'), wallProductId: val('adh_wall_product') },
       primer: { on: on('primer_on'), floor: on('primer_floor'), walls: on('primer_walls'), layers: val('primer_layers') },
       waterproof: { on: on('wp_on'), overlapCm: val('wp_overlap'), showerM2: val('wp_shower'), layers: val('wp_layers'), layerMm: val('wp_mm') },
       tape: { on: on('tape_on'), vertical: on('tape_vertical') },
@@ -78,11 +78,14 @@ function init(form) {
   // ---- Выбор материала: что не подходит или без данных о расходе — недоступно ----
   /** @param {any} input @param {any} res */
   function updatePickers(input, res) {
-    for (const [name, role] of [['adh_product', 'adhesive'], ['plaster_product', 'plaster'], ['base_product', 'base'], ['finish_product', 'finish']]) {
+    const split = splitAdhesive(input);
+    /** @type {[string, string, ('floor'|'walls'|null)][]} */
+    const pickers = [['adh_product', 'adhesive', split ? 'floor' : null], ['adh_wall_product', 'adhesive', 'walls'], ['plaster_product', 'plaster', null], ['base_product', 'base', null], ['finish_product', 'finish', null]];
+    for (const [name, role, surface] of pickers) {
       const sel = /** @type {HTMLSelectElement|null} */ (form.elements.namedItem(name));
       if (!sel) continue;
-      const info = new Map(candidates(products, role, input).map((c) => [c.p.id, c]));
-      const line = res.lines.find((/** @type {any} */ l) => l.role === role);
+      const info = new Map(candidates(products, role, input, surface).map((c) => [c.p.id, c]));
+      const line = res.lines.find((/** @type {any} */ l) => l.role === role && (l.surface ?? null) === surface);
       for (const opt of [...sel.options]) {
         if (!opt.value) { opt.textContent = line && !Number(sel.value) ? t('js.rc_auto_is', { name: byId(line.productId)?.title || '' }) : t('js.rc_auto'); continue; }
         const c = info.get(Number(opt.value));
@@ -96,6 +99,9 @@ function init(form) {
   }
 
   const condText = (/** @type {string} */ cond, /** @type {any} */ input) => (cond === 'tile' ? t('js.rc_c_tile', { mm: input.tile.size }) : t(`js.rc_c_${cond}`));
+  // Название работы в строке: клей при тёплом поле — две строки, «на пол» и «на стены»
+  const workText = (/** @type {any} */ x) => `${t(`js.rc_w_${x.role}`)}${x.surface ? ` — ${t(`js.rc_s_${x.surface}`)}` : ''}`;
+  const lineKey = (/** @type {any} */ l) => `${l.role}${l.surface ? `:${l.surface}` : ''}`;
 
   /** @param {any} l */
   function formula(l) {
@@ -131,6 +137,11 @@ function init(form) {
       /** @type {HTMLElement} */ (roomBox.querySelector('[data-rc-dim-w]')).textContent = `${num(W, 2)} м`;
     }
     updatePickers(input, res);
+    // Пометки над выбором клея: поверх гидроизоляции — только C2 TE и выше; при тёплом поле — два клея
+    const split = splitAdhesive(input);
+    /** @type {HTMLElement} */ (form.querySelector('[data-rc-wp-hint]')).hidden = !input.waterproof.on;
+    /** @type {HTMLElement} */ (form.querySelector('[data-rc-split-hint]')).hidden = !split;
+    /** @type {HTMLElement} */ (form.querySelector('[data-rc-wall-pick]')).hidden = !split;
 
     if (!res.lines.length) linesBox.innerHTML = `<p class="note">${esc(t('js.rc_empty'))}</p>`;
     else linesBox.innerHTML = res.lines.map((/** @type {any} */ l) => {
@@ -144,17 +155,17 @@ function init(form) {
         const f = l.formula;
         // У затирки — площадь плитки с запасом (сколько туб, видно в количестве)
         const need = f.kind === 'layers' ? t('js.calc_range', { min: num(f.min), max: num(f.max) }) : f.kind === 'coverage' ? num(f.area * f.k) : num(f.need);
-        const bump = prevQty[l.role] !== undefined && prevQty[l.role] !== l.qty ? ' is-bump' : '';
+        const bump = prevQty[lineKey(l)] !== undefined && prevQty[lineKey(l)] !== l.qty ? ' is-bump' : '';
         qty = `<div class="rcline__qty"><b class="rcline__n${bump}">${l.qtyMin != null && l.qtyMin !== l.qty ? `${l.qtyMin}–${l.qty}` : l.qty}</b> × ${esc(packLabel(v))} <span class="rcline__need">≈ ${need} ${f.unit}</span></div>
           <details class="rcline__how"><summary>${esc(t('js.calc_formula'))}</summary><div class="calc__formula">${formula(l)}</div></details>`;
       }
-      prevQty[l.role] = l.qty;
+      prevQty[lineKey(l)] = l.qty;
       const price = v.price_minor == null ? `<span class="rcline__price rcline__price--req">${esc(t('js.rc_on_request'))}</span>`
         : l.qty > 0 ? `<span class="rcline__price">${esc(money(v.price_minor * l.qty))}${v.price_confirmed ? '' : '<sup>*</sup>'}</span>` : '';
-      return `<article class="rcline${l.error ? ' rcline--err' : ''}${shown.has(l.role) ? '' : ' is-new'}">
+      return `<article class="rcline${l.error ? ' rcline--err' : ''}${shown.has(lineKey(l)) ? '' : ' is-new'}">
         <a class="rcline__img" href="${esc(p.url)}" tabindex="-1" aria-hidden="true">${p.image ? `<img src="${ROOT}/media/${esc(p.image)}-480.webp" alt="" loading="lazy">` : ''}</a>
         <div class="rcline__body">
-          <span class="rcline__work">${esc(t(`js.rc_w_${l.role}`))}</span>
+          <span class="rcline__work">${esc(workText(l))}</span>
           <a class="rcline__name" href="${esc(p.url)}">${esc(p.title)}${l.role === 'grout' && v.name ? ` · ${esc(v.name)}` : ''}</a>
           ${chips ? `<div class="rcchips">${chips}</div>` : ''}
           ${qty}
@@ -163,13 +174,13 @@ function init(form) {
       </article>`;
     }).join('');
     // Появляются плавно только новые строки — при вводе цифр список не мигает
-    shown = new Set(res.lines.map((/** @type {any} */ l) => l.role));
+    shown = new Set(res.lines.map(lineKey));
 
     // Пояснения: чего нет в каталоге и что нельзя посчитать
     /** @type {string[]} */
     const notes = [];
     for (const n of res.notes) {
-      const work = t(`js.rc_w_${n.role}`);
+      const work = workText(n);
       if (n.code === 'no_confirmed') notes.push(t('js.rc_note_no_confirmed', { work, list: n.unknown.map((/** @type {number} */ id) => byId(id)?.title).join(', ') }));
       else if (n.code === 'no_product') notes.push(t('js.rc_note_no_product', { work }));
       else notes.push(t(`js.rc_note_${n.code}`));

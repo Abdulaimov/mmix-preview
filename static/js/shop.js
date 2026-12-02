@@ -230,6 +230,32 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 })();
 
+(() => {
+  const box = /** @type {HTMLElement|null} */ (document.querySelector('[data-heroslides]'));
+  if (!box) return;
+  const slides = /** @type {HTMLElement[]} */ ([...box.querySelectorAll('[data-slide]')]);
+  const dots = /** @type {HTMLButtonElement[]} */ ([...box.querySelectorAll('[data-slide-dot]')]);
+  if (slides.length < 2) return;
+  let cur = 0, timer = 0, hold = false;
+  const show = (/** @type {number} */ i) => {
+    cur = (i + slides.length) % slides.length;
+    slides.forEach((el, k) => {
+      const on = k === cur;
+      el.classList.toggle('is-active', on);
+      el.toggleAttribute('inert', !on);
+      el.setAttribute('aria-hidden', String(!on));
+    });
+    dots.forEach((d, k) => d.setAttribute('aria-pressed', String(k === cur)));
+  };
+  const start = () => { clearInterval(timer); if (!calm) timer = window.setInterval(() => { if (!hold && !document.hidden) show(cur + 1); }, 5500); };
+  dots.forEach((d, k) => d.addEventListener('click', () => { show(k); start(); }));
+  box.addEventListener('pointerenter', () => { hold = true; });
+  box.addEventListener('pointerleave', () => { hold = false; });
+  box.addEventListener('focusin', () => { hold = true; });
+  box.addEventListener('focusout', () => { hold = false; });
+  start();
+})();
+
 // ---- Метки рекламы и источник первого визита (уходят в заказ, без личных данных) ----
 (() => {
   const p = new URLSearchParams(location.search);
